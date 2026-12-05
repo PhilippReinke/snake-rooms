@@ -1,5 +1,18 @@
 # Server files
 
+## Build the binary
+
+From the project directory on your Mac, with Go 1.27.4 or newer, run:
+
+```sh
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o slitherio-linux-amd64 .
+```
+
+Upload `slitherio-linux-amd64` to the path below. The binary includes the
+web files and runs on the VPS without a Go installation.
+
+## File locations
+
 | What | Where |
 | --- | --- |
 | Linux binary with embedded web files | `/opt/slitherio/slitherio-linux-amd64` |
