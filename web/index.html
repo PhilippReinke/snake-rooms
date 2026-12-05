@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101722">
+  <title>Snake Rooms</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <canvas id="game" aria-label="Snake game arena"></canvas>
+  <div id="hud" class="hidden">
+    <div class="hud-left">
+      <strong id="room-title"></strong>
+      <span id="score"></span>
+      <span id="boost-status">Boost ready</span>
+      <button id="leave" type="button">Leave room</button>
+    </div>
+    <div class="hud-right">
+      <figure id="minimap">
+        <canvas id="map-view" width="240" height="240"
+          aria-label="Positions of snakes in this room"></canvas>
+        <figcaption>▲ You · ● Others</figcaption>
+      </figure>
+      <div id="leaderboard"></div>
+    </div>
+    <button id="boost" type="button" aria-pressed="false">Boost</button>
+    <div class="hint">Move: mouse, touch, WASD, or arrows ·
+      Boost: hold mouse button, Space, or Shift</div>
+  </div>
+  <main id="menu">
+    <header>
+      <div class="logo"><span class="logo-dot"></span> SNAKE ROOMS</div>
+      <h1>Slither together.</h1>
+      <p>Collect food, grow longer, and outlast the other snakes.</p>
+    </header>
+    <section class="card player-card">
+      <label for="player-name">Your name</label>
+      <input id="player-name" maxlength="20" autocomplete="nickname"
+        placeholder="Enter a name" required>
+    </section>
+    <div class="columns">
+      <section class="card">
+        <div class="section-heading">
+          <h2>Public rooms</h2>
+          <button id="refresh" class="text-button" type="button">
+            Refresh
+          </button>
+        </div>
+        <div id="room-list" class="room-list"></div>
+      </section>
+      <section class="card">
+        <h2>Join a private room</h2>
+        <form id="join-form">
+          <label for="room-code">Room code</label>
+          <input id="room-code" maxlength="16" placeholder="Paste room code"
+            autocomplete="off" required>
+          <label for="join-password">Password</label>
+          <input id="join-password" type="password"
+            autocomplete="off" required>
+          <button class="primary" type="submit">Join room</button>
+        </form>
+      </section>
+    </div>
+    <section class="card create-card">
+      <h2>Create a room</h2>
+      <form id="create-form">
+        <label class="check-label">
+          <input id="allow-bots" type="checkbox"> Fill empty spots with bots
+        </label>
+        <div class="create-fields">
+          <div>
+            <label for="new-room-name">Room name</label>
+            <input id="new-room-name" maxlength="32"
+              placeholder="My arena" required>
+          </div>
+          <div class="privacy-field">
+            <label class="check-label" for="is-private">
+              <input id="is-private" type="checkbox"> Private room
+            </label>
+            <input id="new-password" type="password"
+              minlength="4" maxlength="72" placeholder="Room password"
+              autocomplete="new-password" disabled>
+          </div>
+          <button class="primary" type="submit">Create and play</button>
+        </div>
+      </form>
+    </section>
+    <p id="message" role="status"></p>
+  </main>
+  <div id="share" class="share hidden">
+    <span>Private room code: <strong id="share-code"></strong></span>
+    <button id="copy-code" type="button">Copy code</button>
+  </div>
+</body>
+</html>
