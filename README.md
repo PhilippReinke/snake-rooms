@@ -1,5 +1,7 @@
 # Snake Rooms
 
+⚠️ Vibe coded
+
 A multiplayer snake game with public rooms, password-protected private rooms,
 and optional bots. Rooms reset when the server restarts.
 
