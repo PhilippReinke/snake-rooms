@@ -129,12 +129,13 @@ input:disabled { opacity: .5; }
   padding: 7px 12px;
 }
 .room-row button:disabled { opacity: .45; cursor: default; }
-.create-fields {
+.create-fields, .create-settings {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
   align-items: end;
   gap: 16px;
 }
+.create-fields { grid-template-columns: 1fr 1fr auto; }
+.create-settings { grid-template-columns: 1fr 1fr; }
 .create-fields input { margin-bottom: 0; }
 .privacy-field { min-height: 67px; }
 .check-label { margin-bottom: 10px; }
@@ -177,7 +178,6 @@ input:disabled { opacity: .5; }
   display: block;
   width: 100%;
   height: auto;
-  background: #212139;
 }
 #minimap figcaption {
   margin-top: 4px;

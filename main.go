@@ -106,7 +106,7 @@ func newManager() *manager {
 		attempts: make(map[string]*attempt)}
 	m.mainRoom = newID()
 	m.rooms[m.mainRoom] = newRoom(m.mainRoom, "Main Arena",
-		false, false, nil, nil)
+		false, roomSettings{arenaSize: defaultArenaSize}, nil, nil)
 	go m.cleanLoop()
 	return m
 }
@@ -226,17 +226,22 @@ func (m *manager) listRooms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type info struct {
-		ID      string `json:"id"`
-		Name    string `json:"name"`
-		Players int32  `json:"players"`
-		Bots    bool   `json:"bots"`
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Players   int32  `json:"players"`
+		Bots      bool   `json:"bots"`
+		BotCount  int    `json:"botCount"`
+		ArenaSize int    `json:"arenaSize"`
 	}
 	rooms := make([]info, 0)
 	m.mu.RLock()
 	for _, room := range m.rooms {
 		if !room.private {
-			rooms = append(rooms, info{room.id, room.name,
-				room.count.Load(), room.bots})
+			rooms = append(rooms, info{
+				ID: room.id, Name: room.name, Players: room.count.Load(),
+				Bots: room.settings.botCount > 0, BotCount: room.settings.botCount,
+				ArenaSize: room.settings.arenaSize,
+			})
 		}
 	}
 	m.mu.RUnlock()
@@ -253,10 +258,12 @@ func (m *manager) createRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name     string `json:"name"`
-		Private  bool   `json:"private"`
-		Bots     bool   `json:"bots"`
-		Password string `json:"password"`
+		Name      string `json:"name"`
+		Private   bool   `json:"private"`
+		Bots      bool   `json:"bots"`
+		BotCount  *int   `json:"botCount"`
+		ArenaSize *int   `json:"arenaSize"`
+		Password  string `json:"password"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if json.NewDecoder(r.Body).Decode(&req) != nil {
@@ -269,6 +276,24 @@ func (m *manager) createRoom(w http.ResponseWriter, r *http.Request) {
 			len(req.Password) > 72)) {
 		writeError(w, 400, "enter a room name and a password of "+
 			"4 to 72 characters")
+		return
+	}
+	settings := roomSettings{arenaSize: defaultArenaSize}
+	if req.ArenaSize != nil {
+		settings.arenaSize = *req.ArenaSize
+	}
+	if req.BotCount != nil {
+		settings.botCount = *req.BotCount
+	} else if req.Bots {
+		settings.botCount = legacyBotCount
+		settings.fillBots = true
+	}
+	if settings.arenaSize < minArenaSize || settings.arenaSize > maxArenaSize {
+		writeError(w, 400, "arena diameter must be 1500 to 6000")
+		return
+	}
+	if settings.botCount < 0 || settings.botCount > len(botIDs) {
+		writeError(w, 400, "bot count must be 0 to 12")
 		return
 	}
 	var salt, hash []byte
@@ -287,7 +312,7 @@ func (m *manager) createRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newID()
-	m.rooms[id] = newRoom(id, req.Name, req.Private, req.Bots, salt, hash)
+	m.rooms[id] = newRoom(id, req.Name, req.Private, settings, salt, hash)
 	writeJSON(w, 201, map[string]string{"id": id})
 }
 
@@ -344,8 +369,13 @@ func (m *manager) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer room.remove(c.id)
-	if err := ws.writeFrame(1, []byte(`{"type":"welcome",`+
-		`"id":"`+c.id+`","room":"`+room.id+`"}`)); err != nil {
+	welcome, _ := json.Marshal(struct {
+		Type      string `json:"type"`
+		ID        string `json:"id"`
+		Room      string `json:"room"`
+		ArenaSize int    `json:"arenaSize"`
+	}{Type: "welcome", ID: c.id, Room: room.id, ArenaSize: room.settings.arenaSize})
+	if err := ws.writeFrame(1, welcome); err != nil {
 		return
 	}
 	go c.writeLoop()
