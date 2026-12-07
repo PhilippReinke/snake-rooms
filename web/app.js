@@ -11,7 +11,7 @@ const colors = [
   "#a86d42", "#4cc6ff", "#abb1c6", "#688b37",
   "#7554ed", "#ffd1b2", "#2dd9a0", "#b94f63",
 ];
-const arenaSize = 3000;
+let arenaSize;
 const mapView = $("map-view");
 const mapCtx = mapView.getContext("2d");
 let nextMapUpdate = 0;
@@ -34,7 +34,7 @@ let socket = null;
 let myID = "";
 let state = { players: [], food: [] };
 let frames = [];
-let camera = { x: 1500, y: 1500 };
+const camera = { x: 0, y: 0 };
 let pointer = { x: 0, y: 0 };
 let steering = "pointer";
 let steeringAngle = null;
@@ -43,16 +43,16 @@ const pressed = new Set();
 const turnKeys = new Map([
   ["ArrowLeft", -1], ["KeyA", -1], ["ArrowRight", 1], ["KeyD", 1],
 ]);
-const aimKeys = new Set(["ArrowUp", "ArrowDown", "KeyW", "KeyS"]);
 const turnRate = 3.2;
 const turnNudge = Math.PI / 18;
 let lastTurnAt = 0;
 let pointerBoost = false;
 let buttonBoost = false;
-const boostKeys = new Set(["Space", "ShiftLeft", "ShiftRight"]);
+const boostKeys = new Set(["ArrowUp", "KeyW", "ShiftLeft", "ShiftRight"]);
 let currentRoom = "";
 let inputTimer = null;
 let lastBoard = 0;
+let crashUntil = 0;
 
 $("player-name").value = localStorage.getItem("snake-name") || "";
 $("room-code").value = new URLSearchParams(location.search)
@@ -87,8 +87,10 @@ async function loadRooms() {
       const title = document.createElement("strong");
       const count = document.createElement("small");
       title.textContent = room.name;
-      count.textContent = ` ${room.players}/24 players`;
-      if (room.bots) count.append(" · Bots enabled");
+      count.textContent = ` ${room.players}/24 players · Ø ${room.arenaSize}`;
+      if (room.botCount) {
+        count.append(` · ${room.botCount} bot${room.botCount === 1 ? "" : "s"}`);
+      }
       details.append(title, count);
       const button = document.createElement("button");
       button.textContent = room.players >= 24 ? "Full" : "Play";
@@ -126,6 +128,7 @@ function joinRoom(id, password, title, isPrivate) {
     ws.send(JSON.stringify({ type: "join", room: id, name, password }));
   });
   ws.addEventListener("message", (event) => {
+    if (socket !== ws) return;
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.type === "error") {
@@ -134,9 +137,13 @@ function joinRoom(id, password, title, isPrivate) {
     } else if (message.type === "welcome") {
       joined = true;
       myID = message.id;
+      arenaSize = message.arenaSize;
+      camera.x = camera.y = arenaSize / 2;
       state = { players: [], food: [] };
       frames = [];
       nextMapUpdate = 0;
+      lastBoard = -Infinity;
+      crashUntil = 0;
       mapCtx.clearRect(0, 0, mapView.width, mapView.height);
       pressed.clear();
       pointerBoost = false;
@@ -155,10 +162,17 @@ function joinRoom(id, password, title, isPrivate) {
     } else if (message.type === "food") {
       roomFood = message.food;
     } else if (message.type === "state") {
+      const previousLife = state.players.find((player) => player.id === myID)?.life;
       message.food = roomFood;
       state = message;
-      updateBoost();
       const now = performance.now();
+      const me = state.players.find((player) => player.id === myID);
+      if (me && previousLife !== undefined && me.life !== previousLife) {
+        steeringAngle = null;
+        crashUntil = now + 1500;
+        lastBoard = -Infinity;
+      }
+      updateBoost(me);
       if (now >= nextMapUpdate) {
         drawMinimap();
         nextMapUpdate = now + 100;
@@ -179,8 +193,6 @@ function joinRoom(id, password, title, isPrivate) {
         players: new Map(message.players.map((p) => [p.id, p])) });
       if (frames.length > 8) frames.shift();
       if (performance.now() - lastBoard > 500) updateBoard();
-    } else if (message.type === "died") {
-      $("score").textContent = "You crashed! Growing again…";
     }
   });
   ws.addEventListener("close", () => {
@@ -220,11 +232,7 @@ function sendInput() {
   if (!socket || socket.readyState !== WebSocket.OPEN || !myID) return;
   lastInputAt = performance.now();
   advanceTurn(lastInputAt);
-  if (steering === "keyboard") {
-    const y = Number(pressed.has("ArrowDown") || pressed.has("KeyS")) -
-      Number(pressed.has("ArrowUp") || pressed.has("KeyW"));
-    if (y) steeringAngle = y * Math.PI / 2;
-  } else if (steering === "pointer" &&
+  if (steering === "pointer" &&
       Math.hypot(pointer.x, pointer.y) >= 8) {
     steeringAngle = Math.atan2(pointer.y, pointer.x);
   }
@@ -241,6 +249,13 @@ function drawMinimap() {
   const pad = 12;
   const scale = (size - 2 * pad) / arenaSize;
   mapCtx.clearRect(0, 0, size, size);
+  mapCtx.beginPath();
+  mapCtx.arc(size / 2, size / 2, size / 2 - pad, 0, Math.PI * 2);
+  mapCtx.fillStyle = "#212139";
+  mapCtx.fill();
+  mapCtx.strokeStyle = "#bf8af9";
+  mapCtx.lineWidth = 3;
+  mapCtx.stroke();
   let me;
   for (const player of state.players) {
     if (player.id === myID) {
@@ -271,8 +286,7 @@ function drawMinimap() {
   mapCtx.restore();
 }
 
-function updateBoost() {
-  const me = state.players.find((player) => player.id === myID);
+function updateBoost(me) {
   if (!me) return;
   const button = $("boost");
   const status = me.boosting ? "Boosting" :
@@ -301,7 +315,8 @@ function updateBoard() {
     board.append(row);
   }
   const me = state.players.find((player) => player.id === myID);
-  $("score").textContent = me ? `Length ${me.body.length}` : "";
+  const length = me ? `Length ${me.body.length}` : "";
+  $("score").textContent = lastBoard < crashUntil ? `Crashed · ${length}` : length;
 }
 
 function resize() {
@@ -344,7 +359,7 @@ function pointY(body, oldBody, index, mix) {
 
 function previousBody(pair, player) {
   const old = pair.from.players.get(player.id);
-  if (!old) return null;
+  if (!old || old.life !== player.life) return null;
   const dx = player.body[0][0] - old.body[0][0];
   const dy = player.body[0][1] - old.body[0][1];
   return dx * dx + dy * dy > 120 * 120 ? null : old.body;
@@ -367,8 +382,16 @@ function draw(now) {
   ctx.save();
   ctx.translate(width / 2 - camera.x, height / 2 - camera.y);
 
+  const radius = arenaSize / 2;
+  ctx.beginPath();
+  ctx.arc(radius, radius, radius, 0, Math.PI * 2);
   ctx.fillStyle = "#111327";
-  ctx.fillRect(0, 0, arenaSize, arenaSize);
+  ctx.fill();
+  ctx.strokeStyle = "#bf8af9";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.save();
+  ctx.clip();
   const left = Math.max(0, Math.floor((camera.x - width / 2) / 48) * 48);
   const right = Math.min(arenaSize, camera.x + width / 2);
   const top = Math.max(0, Math.floor((camera.y - height / 2) / 48) * 48);
@@ -381,9 +404,7 @@ function draw(now) {
     }
   }
   ctx.fill();
-  ctx.strokeStyle = "#bf8af9";
-  ctx.lineWidth = 3;
-  ctx.strokeRect(0, 0, arenaSize, arenaSize);
+  ctx.restore();
 
   for (const food of local ? local.to.state.food : []) {
     if (food.x < camera.x - width / 2 - 20 ||
@@ -391,7 +412,7 @@ function draw(now) {
         food.y < camera.y - height / 2 - 20 ||
         food.y > camera.y + height / 2 + 20) continue;
     const color = Math.abs(food.x * 17 + food.y * 31) % pellets.length;
-    const size = 26 + color * 2;
+    const size = 26 + color * 2 + Math.min(20, (food.mass ?? 1) * 2 - 2);
     ctx.drawImage(pellets[color], food.x - size / 2, food.y - size / 2,
       size, size);
   }
@@ -407,10 +428,12 @@ function draw(now) {
     const oldBody = previousBody(pair, player);
     const headX = pointX(body, oldBody, 0, pair.mix);
     const headY = pointY(body, oldBody, 0, pair.mix);
-    if (headX < camera.x - width / 2 - 1700 ||
-        headX > camera.x + width / 2 + 1700 ||
-        headY < camera.y - height / 2 - 1700 ||
-        headY > camera.y + height / 2 + 1700) continue;
+    const viewX = width / 2 + 48;
+    const viewY = height / 2 + 48;
+    if (!body.some((_, i) =>
+      Math.abs(pointX(body, oldBody, i, pair.mix) - camera.x) < viewX &&
+      Math.abs(pointY(body, oldBody, i, pair.mix) - camera.y) < viewY,
+    )) continue;
     ctx.beginPath();
     const tailIndex = body.length - 1;
     ctx.moveTo(pointX(body, oldBody, tailIndex, pair.mix),
@@ -489,7 +512,8 @@ $("create-form").addEventListener("submit", async (event) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, private: isPrivate, password,
-        bots: $("allow-bots").checked }),
+        botCount: $("bot-count").valueAsNumber,
+        arenaSize: $("arena-size").valueAsNumber }),
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
@@ -565,13 +589,7 @@ window.addEventListener("keydown", (event) => {
       steeringAngle += direction * turnNudge;
     }
     pressed.add(event.code);
-  } else if (aimKeys.has(event.code)) {
-    event.preventDefault();
-    if (event.repeat) return;
-    pressed.add(event.code);
-    steering = "keyboard";
   } else if (boostKeys.has(event.code)) {
-    if (event.code === "Space" && event.target === $("leave")) return;
     pressed.add(event.code);
   } else return;
   event.preventDefault();

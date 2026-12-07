@@ -11,8 +11,9 @@ import (
 
 func TestBoostStartsAtSpawnAndStopsAtMinimum(t *testing.T) {
 	r := room{
-		players: make(map[string]*player),
-		rng:     rand.New(rand.NewSource(1)),
+		settings: roomSettings{arenaSize: defaultArenaSize},
+		players:  make(map[string]*player),
+		rng:      rand.New(rand.NewSource(1)),
 	}
 	p := &player{id: "test", lastMove: time.Now()}
 	r.spawn(p)
@@ -22,7 +23,7 @@ func TestBoostStartsAtSpawnAndStopsAtMinimum(t *testing.T) {
 		p.body[i] = point{700 - float64(i*11), 700}
 	}
 	for range foodTarget {
-		r.food = append(r.food, food{40, 40})
+		r.food = append(r.food, food{X: 40, Y: 40})
 	}
 
 	p.boost = true
@@ -58,7 +59,7 @@ func TestSlowClientReceivesLatestFoodAndPositions(t *testing.T) {
 	}
 	r.broadcast() // Leave an obsolete frame waiting for the writer.
 	head := r.players[c.id].body[0]
-	r.food[0] = food{int(head.X), int(head.Y)}
+	r.food[0] = food{X: int(head.X), Y: int(head.Y)}
 	r.step()
 	r.broadcast()
 	latest := <-c.frames
@@ -68,6 +69,79 @@ func TestSlowClientReceivesLatestFoodAndPositions(t *testing.T) {
 	var s snapshot
 	if err := json.Unmarshal(latest.players, &s); err != nil || s.Tick != r.tick {
 		t.Fatal("writer received stale movement")
+	}
+}
+
+func TestRoundBorderAndSafeRespawn(t *testing.T) {
+	for _, size := range []int{minArenaSize, defaultArenaSize, maxArenaSize} {
+		r := botTestRoom(false)
+		r.settings.arenaSize = size
+		c := &client{id: "test", out: make(chan []byte, 1)}
+		r.add(c, "Test")
+		p := r.players[c.id]
+		center := r.center()
+		angle := math.Pi / 4
+		head := center.advance(angle, center.X-snakeRadius-1)
+		for i := range p.body {
+			p.body[i] = head.advance(angle, -float64(i*bodySpacing))
+		}
+		p.angle, p.wanted = angle, angle
+		r.step()
+		if p.life != 2 || len(c.out) != 1 || len(p.body) != spawnLength {
+			t.Fatalf("touching the diagonal border should kill and respawn at size %d", size)
+		}
+		for _, part := range p.body {
+			if !r.inside(part, snakeRadius) {
+				t.Fatalf("respawn left a segment outside the arena at size %d", size)
+			}
+		}
+		for _, f := range r.food {
+			if !r.inside(point{float64(f.X), float64(f.Y)}, 0) {
+				t.Fatalf("pellet outside the arena at size %d", size)
+			}
+		}
+	}
+}
+
+func TestGrowthPastOldLimit(t *testing.T) {
+	r := botTestRoom(false)
+	p := &player{id: "test", body: make([]point, 150)}
+	head := r.center()
+	for i := range p.body {
+		p.body[i] = point{head.X - float64(i*bodySpacing), head.Y}
+	}
+	r.players[p.id] = p
+	r.food = []food{{X: int(head.X), Y: int(head.Y), Mass: 4}}
+	r.step()
+	if len(p.body) != 154 {
+		t.Fatalf("eating at length 150 should still grow the snake, got %d", len(p.body))
+	}
+	if turnPerTick(1_000_000) <= 0 {
+		t.Fatal("long snakes must still be able to turn")
+	}
+}
+
+func TestHeadOnCollisionIsSimultaneous(t *testing.T) {
+	r := botTestRoom(false)
+	center := r.center()
+	for _, side := range []int{-1, 1} {
+		angle := 0.0
+		if side > 0 {
+			angle = math.Pi
+		}
+		p := &player{id: strconv.Itoa(side), angle: angle, wanted: angle,
+			body: make([]point, spawnLength)}
+		head := point{center.X + float64(side*12), center.Y}
+		for i := range p.body {
+			p.body[i] = head.advance(angle, -float64(i*bodySpacing))
+		}
+		r.players[p.id] = p
+	}
+	r.step()
+	for _, p := range r.players {
+		if p.life != 1 {
+			t.Fatal("both snakes should respawn after a head-on collision")
+		}
 	}
 }
 
