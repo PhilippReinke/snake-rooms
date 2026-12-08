@@ -120,15 +120,31 @@ input:disabled { opacity: .5; }
   gap: 10px;
 }
 .room-row:first-child { border-top: 0; }
+.room-row strong { overflow-wrap: anywhere; }
 .room-row small, .empty { color: #93a8b8; }
-.room-row button {
+.room-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.room-actions button {
   border: 1px solid #69cea8;
   background: transparent;
   color: #95edca;
   border-radius: 8px;
   padding: 7px 12px;
 }
-.room-row button:disabled { opacity: .45; cursor: default; }
+.room-actions button:disabled { opacity: .45; cursor: default; }
+.room-actions .delete-button { border-color: #b36a76; color: #ffc0ca; }
+.room-actions .delete-button:hover { background: #522b42; }
+#private-rooms { border-top: 1px solid #314356; margin-top: 10px; }
+#private-rooms h3 { margin: 14px 0 2px; font-size: 15px; }
+#delete-dialog {
+  width: min(390px, calc(100% - 32px));
+  border: 1px solid #8e83bf;
+  border-radius: 14px;
+  background: #17192d;
+  padding: 22px;
+}
+#delete-dialog h2 { margin: 0; }
+#delete-dialog p { line-height: 1.5; overflow-wrap: anywhere; }
+#delete-dialog::backdrop { background: #080a16b8; }
 .create-fields, .create-settings {
   display: grid;
   align-items: end;

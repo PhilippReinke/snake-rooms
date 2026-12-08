@@ -62,7 +62,7 @@ func (r *room) steerBots() {
 }
 
 func (r *room) steerBot(p *player) {
-	head, nav := p.body[0], &p.bot
+	head, nav := p.trail.head, &p.bot
 	center := r.center()
 	towardCenter := math.Atan2(center.Y-head.Y, center.X-head.X)
 	nearEdge := !r.inside(head, 180)
@@ -106,29 +106,30 @@ func (r *room) steerBot(p *player) {
 }
 
 func (r *room) foodHeading(p *player, fallback float64) float64 {
-	head := p.body[0]
+	head := p.trail.head
 	sin, cos := math.Sincos(p.angle)
 	wanted, best := fallback, 300.0*300
-	for _, f := range r.food {
-		dx, dy := float64(f.X)-head.X, float64(f.Y)-head.Y
-		forward := dx*cos + dy*sin
-		lateral := dy*cos - dx*sin
-		// In particular, ignore close pellets the snake cannot turn sharply
-		// enough to reach. Steering back toward a missed pellet makes it orbit.
-		if forward <= 0 || math.Abs(lateral) > 10+.55*forward {
-			continue
+	r.food.nearby(head, 600, func(cell *foodCell) {
+		for _, f := range cell.pellets {
+			dx, dy := float64(f.X)-head.X, float64(f.Y)-head.Y
+			forward := dx*cos + dy*sin
+			lateral := dy*cos - dx*sin
+			// Ignore close pellets that the snake cannot turn sharply enough to reach.
+			if forward <= 0 || math.Abs(lateral) > 10+.55*forward {
+				continue
+			}
+			score := (dx*dx + dy*dy + 3*lateral*lateral) / float64(min(4, f.Mass))
+			if score < best {
+				wanted, best = math.Atan2(dy, dx), score
+			}
 		}
-		score := (dx*dx + dy*dy + 3*lateral*lateral) / float64(min(4, max(1, f.Mass)))
-		if score < best {
-			wanted, best = math.Atan2(dy, dx), score
-		}
-	}
+	})
 	return wanted
 }
 
 func (r *room) clearBotPath(p *player, wanted float64, ticks int) int {
-	head, angle := p.body[0], p.angle
-	turn := turnPerTick(len(p.body))
+	head, angle := p.trail.head, p.angle
+	turn := turnPerTick(p.bodyLength(), false)
 	for i := range ticks {
 		angle = turnToward(angle, wanted, turn)
 		head = head.advance(angle, normalSpeed/tickRate)

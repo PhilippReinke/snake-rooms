@@ -14,14 +14,18 @@ const (
 	minArenaSize     = 1500
 	maxArenaSize     = 6000
 	tickRate         = 30
+	snapshotEvery    = 2
 	foodTarget       = 480
 	maxPlayers       = 24
 	spawnLength      = 14
-	minBoostLength   = 8
+	spawnMass        = 30
+	minBoostMass     = 12
+	boostCost        = 3
 	boostCostTicks   = tickRate / 2
 	normalSpeed      = 145.0
 	boostSpeed       = 245.0
 	bodySpacing      = 11
+	pathScale        = 4 // Quarter-unit coordinates fit in int16 across the arena.
 	collisionRadius  = 18
 	snakeRadius      = 12
 )
@@ -38,36 +42,40 @@ func (p point) advance(angle, distance float64) point {
 	return point{p.X + cos*distance, p.Y + sin*distance}
 }
 
-type food struct {
-	X    int `json:"x"`
-	Y    int `json:"y"`
-	Mass int `json:"mass,omitempty"`
+type player struct {
+	id          string
+	name        string
+	color       int
+	angle       float64
+	wanted      float64
+	turn        int
+	pendingTurn int
+	boost       bool
+	boosting    bool
+	boostTicks  int
+	mass        int
+	trail       trail
+	viewBody    [][2]int16
+	client      *client
+	lastMove    time.Time
+	life        uint64
+	bot         botNavigation
 }
 
-type player struct {
-	id         string
-	name       string
-	color      int
-	angle      float64
-	wanted     float64
-	boost      bool
-	boosting   bool
-	boostTicks int
-	body       []point
-	client     *client
-	lastMove   time.Time
-	life       uint64
-	bot        botNavigation
+func (p *player) bodyLength() float64 {
+	return (spawnLength-1)*bodySpacing + float64(p.mass-spawnMass)*1.5
 }
 
 type playerView struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Color    int      `json:"color"`
-	Angle    float64  `json:"angle"`
-	Boosting bool     `json:"boosting"`
-	Body     [][2]int `json:"body"`
-	Life     uint64   `json:"life"`
+	ID       string     `json:"id"`
+	Name     string     `json:"name"`
+	Color    int        `json:"color"`
+	Angle    float64    `json:"angle"`
+	Boosting bool       `json:"boosting"`
+	Score    int        `json:"score"`
+	Body     [][2]int16 `json:"body"`
+	Path     [3]int     `json:"path"` // Newest anchor, head gap, and length.
+	Life     uint64     `json:"life"`
 }
 
 type snapshot struct {
@@ -78,13 +86,9 @@ type snapshot struct {
 	BoostFloor int `json:"boostFloor"`
 }
 
-type foodUpdate struct {
-	data []byte
-}
-
 type roomFrame struct {
 	players []byte
-	food    *foodUpdate
+	food    []*foodUpdate
 }
 
 type roomSettings struct {
@@ -94,23 +98,25 @@ type roomSettings struct {
 }
 
 type room struct {
-	tick       uint64
-	cachedFood *foodUpdate
-	id         string
-	name       string
-	private    bool
-	settings   roomSettings
-	salt       []byte
-	password   []byte
-	mu         sync.Mutex
-	players    map[string]*player
-	food       []food
-	bodies     bodyGrid
-	rng        *rand.Rand
-	count      atomic.Int32
-	closed     atomic.Bool
-	lastUsed   atomic.Int64
-	done       chan struct{}
+	tick     uint64
+	id       string
+	name     string
+	owner    string
+	private  bool
+	settings roomSettings
+	salt     []byte
+	password []byte
+	mu       sync.Mutex
+	players  map[string]*player
+	food     foodField
+	bodies   bodyGrid
+	views    []playerView
+	rng      *rand.Rand
+	count    atomic.Int32
+	closed   atomic.Bool
+	lastUsed atomic.Int64
+	done     chan struct{}
+	wake     chan struct{}
 }
 
 func newRoom(id, name string, private bool, settings roomSettings, salt, hash []byte) *room {
@@ -120,9 +126,9 @@ func newRoom(id, name string, private bool, settings roomSettings, salt, hash []
 		players: make(map[string]*player),
 		rng:     rand.New(rand.NewSource(time.Now().UnixNano())),
 		done:    make(chan struct{}),
+		wake:    make(chan struct{}, 1),
 	}
 	r.lastUsed.Store(time.Now().Unix())
-	r.replenishFood()
 	go r.run()
 	return r
 }
@@ -144,23 +150,15 @@ func (r *room) randomPoint(inset float64) point {
 	return center.advance(r.rng.Float64()*2*math.Pi, radius)
 }
 
-func (r *room) randomFood() food {
-	p := r.randomPoint(40)
-	return food{X: int(p.X), Y: int(p.Y)}
-}
-
 func (r *room) replenishFood() {
 	size := r.settings.arenaSize
+	if r.food.width == 0 {
+		r.food.init(size)
+	}
 	target := int(foodTarget * int64(size) * int64(size) / (defaultArenaSize * defaultArenaSize))
-	if len(r.food) < target || len(r.food) > target+100 {
-		r.cachedFood = nil
-	}
-	for len(r.food) < target {
-		r.food = append(r.food, r.randomFood())
-	}
-	if excess := len(r.food) - target - 100; excess > 0 {
-		copy(r.food, r.food[excess:])
-		r.food = r.food[:len(r.food)-excess]
+	for r.food.ambient < target {
+		p := r.randomPoint(40)
+		r.food.add(food{X: int(p.X), Y: int(p.Y), Mass: 1 + r.rng.Intn(3)}, false)
 	}
 }
 
@@ -191,7 +189,12 @@ func (r *room) add(c *client, name string) bool {
 		client: c, lastMove: time.Now()}
 	r.spawn(p)
 	r.players[p.id] = p
-	r.count.Add(1)
+	if r.count.Add(1) == 1 {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
 	r.syncBots()
 	r.lastUsed.Store(time.Now().Unix())
 	return true
@@ -208,15 +211,22 @@ func (r *room) remove(id string) {
 	r.syncBots()
 	if len(r.players) == 0 {
 		r.lastUsed.Store(time.Now().Unix())
+		r.bodies = bodyGrid{}
+		r.views = nil
 	}
 }
 
-func (r *room) input(id string, angle *float64, boost bool) {
+func (r *room) input(id string, angle *float64, turn int, boost bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p := r.players[id]; p != nil {
 		if angle != nil {
-			p.wanted = *angle
+			p.wanted = math.Remainder(*angle, 2*math.Pi)
+		}
+		p.turn = min(1, max(-1, turn))
+		if p.turn != 0 || angle != nil {
+			// Preserve a tap that begins and ends between two simulation ticks.
+			p.pendingTurn = p.turn
 		}
 		p.boost = boost
 		p.lastMove = time.Now()
@@ -237,12 +247,12 @@ func (r *room) spawn(p *player) {
 			if other == p {
 				continue
 			}
-			for _, part := range other.body {
+			other.trail.eachPoint(other.bodyLength(), func(part point) {
 				dx, dy := part.X-candidate.X, part.Y-candidate.Y
 				projection := min(length, max(0, dx*backX+dy*backY))
 				dx, dy = dx-projection*backX, dy-projection*backY
 				nearest = min(nearest, dx*dx+dy*dy)
-			}
+			})
 		}
 		if nearest > best {
 			head, p.angle, best = candidate, angle, nearest
@@ -252,30 +262,52 @@ func (r *room) spawn(p *player) {
 		}
 	}
 	p.wanted = p.angle
+	p.turn = 0
+	p.pendingTurn = 0
 	p.boost = false
 	p.boosting = false
 	p.boostTicks = 0
+	p.mass = spawnMass
 	p.life++
 	p.bot = botNavigation{roamAngle: p.angle, roamUntil: r.tick + 2*tickRate,
 		checkpoint: head, checkTick: r.tick + 4*tickRate}
-	p.body = make([]point, spawnLength)
-	for i := range p.body {
-		p.body[i] = head.advance(p.angle, -float64(i*bodySpacing))
+	p.trail.reset(head, p.angle)
+	if cap(p.viewBody) > spawnLength*4 {
+		p.viewBody = nil
 	}
 }
 
 func (r *room) run() {
-	ticker := time.NewTicker(time.Second / tickRate)
-	defer ticker.Stop()
+	var ticker *time.Ticker
+	var ticks <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-r.done:
 			return
-		case <-ticker.C:
+		case <-r.wake:
+			if ticker == nil {
+				ticker = time.NewTicker(time.Second / tickRate)
+				ticks = ticker.C
+			}
+		case <-ticks:
 			r.mu.Lock()
-			if len(r.players) > 0 {
+			if r.closed.Load() {
+				r.mu.Unlock()
+				return
+			}
+			if len(r.players) == 0 {
+				ticker.Stop()
+				ticker, ticks = nil, nil
+			} else {
 				r.step()
-				r.broadcast()
+				if r.tick%snapshotEvery == 0 {
+					r.broadcast()
+				}
 			}
 			r.mu.Unlock()
 		}
@@ -286,9 +318,13 @@ func turnDelta(from, to float64) float64 {
 	return math.Atan2(math.Sin(to-from), math.Cos(to-from))
 }
 
-func turnPerTick(length int) float64 {
-	growth := float64(max(0, length-spawnLength))
-	return (5.2 - 1.7*growth/(growth+136)) / tickRate
+func turnPerTick(length float64, boosting bool) float64 {
+	growth := max(0, length-(spawnLength-1)*bodySpacing)
+	rate := 5.2 - 1.7*growth/(growth+1500)
+	if boosting {
+		rate *= .8
+	}
+	return rate / tickRate
 }
 
 func turnToward(angle, wanted, limit float64) float64 {
@@ -297,70 +333,62 @@ func turnToward(angle, wanted, limit float64) float64 {
 
 func (r *room) step() {
 	r.tick++
-	if r.settings.botCount > 0 {
-		r.bodies.rebuild(r.players)
-		r.steerBots()
+	if r.food.width == 0 {
+		r.replenishFood()
 	}
+	now := time.Now()
 	for _, p := range r.players {
-		if time.Since(p.lastMove) > 2*time.Second {
+		if now.Sub(p.lastMove) > 2*time.Second {
 			p.boost = false
+			p.turn = 0
+			p.pendingTurn = 0
 		}
-		p.angle = turnToward(p.angle, p.wanted, turnPerTick(len(p.body)))
 		speed := normalSpeed
-		p.boosting = p.boost && len(p.body) > minBoostLength
+		p.boosting = p.boost && p.mass >= minBoostMass+boostCost
+		limit := turnPerTick(p.bodyLength(), p.boosting)
+		turn := p.turn
+		if turn == 0 {
+			turn = p.pendingTurn
+		}
+		p.pendingTurn = 0
+		if turn != 0 {
+			p.angle = math.Remainder(p.angle+float64(turn)*limit, 2*math.Pi)
+			p.wanted = p.angle
+		} else {
+			p.angle = turnToward(p.angle, p.wanted, limit)
+		}
 		if p.boosting {
 			speed = boostSpeed
 			p.boostTicks++
 			if p.boostTicks == boostCostTicks {
 				p.boostTicks = 0
-				r.dropFood(p.body[len(p.body)-1], 1)
-				p.body = p.body[:len(p.body)-1]
+				_, tail := p.trail.tailPosition(p.bodyLength())
+				r.dropFood(tail, boostCost, 0)
+				p.mass -= boostCost
 			}
 		}
-		p.body[0] = p.body[0].advance(p.angle, speed/tickRate)
-		for i := 1; i < len(p.body); i++ {
-			prev, cur := p.body[i-1], &p.body[i]
-			dx, dy := prev.X-cur.X, prev.Y-cur.Y
-			if distSquared := dx*dx + dy*dy; distSquared > bodySpacing*bodySpacing {
-				scale := bodySpacing / math.Sqrt(distSquared)
-				cur.X = prev.X - dx*scale
-				cur.Y = prev.Y - dy*scale
-			}
-		}
+		p.trail.advance(p.angle, speed/tickRate)
 	}
 
-	r.bodies.rebuild(r.players)
+	opponents := len(r.players) > 1
+	if opponents {
+		r.bodies.rebuild(r.players)
+	}
 	var crashed [maxPlayers]*player
 	nCrashed := 0
 	for _, p := range r.players {
-		head := p.body[0]
-		if !r.inside(head, snakeRadius) || r.bodies.near(head, p, collisionRadius) {
+		head := p.trail.head
+		if !r.inside(head, snakeRadius) || (opponents && r.bodies.near(head, p, collisionRadius)) {
 			crashed[nCrashed] = p
 			nCrashed++
 			continue
 		}
-		for i := 0; i < len(r.food); {
-			f := r.food[i]
-			if distanceSquared(head, point{float64(f.X), float64(f.Y)}) < 18*18 {
-				tail := p.body[len(p.body)-1]
-				for range max(1, f.Mass) {
-					p.body = append(p.body, tail)
-				}
-				r.cachedFood = nil
-				r.food[i] = r.food[len(r.food)-1]
-				r.food = r.food[:len(r.food)-1]
-			} else {
-				i++
-			}
-		}
+		p.mass += r.food.eat(head)
+		p.trail.trim(p.bodyLength())
 	}
 	for _, p := range crashed[:nCrashed] {
-		// Bundle a long snake's mass into richer pellets along its whole path.
-		stride := max(5, (len(p.body)+79)/80)
-		for i := 0; i < len(p.body); i += stride {
-			r.dropFood(p.body[i], max(1, stride/5))
-		}
-		p.body = nil
+		r.dropCarcass(p)
+		p.trail = trail{}
 	}
 	for _, p := range crashed[:nCrashed] {
 		r.spawn(p)
@@ -369,48 +397,68 @@ func (r *room) step() {
 		}
 	}
 	r.replenishFood()
+	if r.settings.botCount > 0 {
+		if opponents && nCrashed > 0 {
+			r.bodies.rebuild(r.players)
+		}
+		r.steerBots()
+	}
 }
 
-func (r *room) dropFood(p point, mass int) {
+func (r *room) dropCarcass(p *player) {
+	length := p.trail.visibleLength(p.bodyLength())
+	mass := p.mass * 3 / 4
+	count := min(maxDeathDrops, 1+int(length)/22, mass/4)
+	for i := range count {
+		distance := (float64(i) + .5) * length / float64(count)
+		_, position := p.trail.tailPosition(distance)
+		value := mass / count
+		if i < mass%count {
+			value++
+		}
+		r.dropFood(position, value, p.color+1)
+	}
+}
+
+func (r *room) dropFood(p point, mass, glow int) {
 	if r.inside(p, snakeRadius) {
-		r.cachedFood = nil
-		r.food = append(r.food, food{X: int(p.X), Y: int(p.Y), Mass: mass})
+		r.food.add(food{X: int(p.X), Y: int(p.Y), Mass: mass, Glow: glow}, true)
 	}
 }
 
 func (r *room) broadcast() {
-	// Cache immutable bytes so even a client that skips frames receives
-	// the current food map before the corresponding player positions.
-	if r.cachedFood == nil {
-		data, err := json.Marshal(struct {
-			Type string `json:"type"`
-			Food []food `json:"food"`
-		}{Type: "food", Food: r.food})
-		if err != nil {
-			return
-		}
-		r.cachedFood = &foodUpdate{data: data}
+	if cap(r.views) < len(r.players) {
+		r.views = make([]playerView, 0, maxPlayers)
 	}
-	s := snapshot{Type: "state", Tick: r.tick, BoostFloor: minBoostLength,
-		Players: make([]playerView, 0, len(r.players))}
+	clear(r.views)
+	r.views = r.views[:0]
 	for _, p := range r.players {
-		view := playerView{ID: p.id, Name: p.name, Color: p.color,
+		p.viewBody = p.viewBody[:0]
+		length := p.trail.visibleLength(p.bodyLength())
+		p.trail.eachPoint(length, func(part point) {
+			p.viewBody = append(p.viewBody, [2]int16{
+				int16(math.Round(part.X * pathScale)), int16(math.Round(part.Y * pathScale)),
+			})
+		})
+		r.views = append(r.views, playerView{ID: p.id, Name: p.name, Color: p.color,
 			Angle:    math.Remainder(p.angle, 2*math.Pi),
 			Boosting: p.boosting,
+			Score:    p.mass,
 			Life:     p.life,
-			Body:     make([][2]int, len(p.body))}
-		for i, part := range p.body {
-			view.Body[i] = [2]int{int(part.X), int(part.Y)}
-		}
-		s.Players = append(s.Players, view)
+			Body:     p.viewBody,
+			Path: [3]int{p.trail.sequence, int(math.Round(p.trail.gap * pathScale)),
+				int(math.Round(length * pathScale))}})
 	}
+	s := snapshot{Type: "state", Tick: r.tick, BoostFloor: minBoostMass + boostCost,
+		Players: r.views}
 	data, err := json.Marshal(s)
 	if err != nil {
 		return
 	}
+	frame := roomFrame{players: data, food: r.food.snapshot()}
 	for _, p := range r.players {
 		if p.client != nil {
-			p.client.queueFrame(roomFrame{players: data, food: r.cachedFood})
+			p.client.queueFrame(frame)
 		}
 	}
 }

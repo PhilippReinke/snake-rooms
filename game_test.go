@@ -19,29 +19,28 @@ func TestBoostStartsAtSpawnAndStopsAtMinimum(t *testing.T) {
 	r.spawn(p)
 	r.players[p.id] = p
 	p.angle, p.wanted = 0, 0
-	for i := range p.body {
-		p.body[i] = point{700 - float64(i*11), 700}
-	}
+	p.trail.reset(point{700, 700}, 0)
+	r.food.init(defaultArenaSize)
 	for range foodTarget {
-		r.food = append(r.food, food{X: 40, Y: 40})
+		r.food.add(food{X: 40, Y: 40, Mass: 1}, false)
 	}
 
 	p.boost = true
 	r.step()
-	if !p.boosting || p.body[0].X <= 700+145.0/tickRate {
+	if !p.boosting || p.trail.head.X <= 700+normalSpeed/tickRate {
 		t.Fatal("a newly spawned snake did not accelerate")
 	}
 	for i := 1; i < boostCostTicks; i++ {
 		r.step()
 	}
-	if len(p.body) != spawnLength-1 || len(r.food) != foodTarget+1 {
-		t.Fatal("boost should spend one segment and leave a pellet")
+	if p.mass != spawnMass-boostCost || r.food.nextDrop != 1 {
+		t.Fatal("boost should spend mass and leave a pellet")
 	}
 
-	p.body = p.body[:minBoostLength]
-	x := p.body[0].X
+	p.mass = minBoostMass
+	x := p.trail.head.X
 	r.step()
-	if p.boosting || math.Abs(p.body[0].X-x-145.0/tickRate) > 1e-8 {
+	if p.boosting || math.Abs(p.trail.head.X-x-normalSpeed/tickRate) > 1e-8 {
 		t.Fatal("boost should stop at the minimum length")
 	}
 }
@@ -54,17 +53,22 @@ func TestSlowClientReceivesLatestFoodAndPositions(t *testing.T) {
 	r.broadcast()
 	first := <-c.frames
 	r.broadcast()
-	if next := <-c.frames; first.food != next.food {
+	if next := <-c.frames; &first.food[0] != &next.food[0] {
 		t.Fatal("unchanged food should reuse its published map")
 	}
-	r.broadcast() // Leave an obsolete frame waiting for the writer.
-	head := r.players[c.id].body[0]
-	r.food[0] = food{X: int(head.X), Y: int(head.Y)}
+	r.dropFood(point{500, 1400}, 6, 1)
+	r.broadcast() // Leave one food update in an obsolete frame.
+	head := r.players[c.id].trail.head
+	r.food.add(food{X: int(head.X), Y: int(head.Y), Mass: 3}, false)
+	r.dropFood(point{2500, 1400}, 6, 2)
 	r.step()
 	r.broadcast()
 	latest := <-c.frames
-	if latest.food == first.food {
-		t.Fatal("a client skipping updates must still see food changes")
+	for _, position := range []point{{500, 1400}, {2500, 1400}} {
+		index := r.food.coordinate(position.Y)*r.food.width + r.food.coordinate(position.X)
+		if latest.food[index] == first.food[index] {
+			t.Fatal("a client skipping updates must still see changes to both cells")
+		}
 	}
 	var s snapshot
 	if err := json.Unmarshal(latest.players, &s); err != nil || s.Tick != r.tick {
@@ -82,22 +86,22 @@ func TestRoundBorderAndSafeRespawn(t *testing.T) {
 		center := r.center()
 		angle := math.Pi / 4
 		head := center.advance(angle, center.X-snakeRadius-1)
-		for i := range p.body {
-			p.body[i] = head.advance(angle, -float64(i*bodySpacing))
-		}
+		p.trail.reset(head, angle)
 		p.angle, p.wanted = angle, angle
 		r.step()
-		if p.life != 2 || len(c.out) != 1 || len(p.body) != spawnLength {
+		if p.life != 2 || len(c.out) != 1 || p.mass != spawnMass {
 			t.Fatalf("touching the diagonal border should kill and respawn at size %d", size)
 		}
-		for _, part := range p.body {
+		p.trail.eachPoint(p.bodyLength(), func(part point) {
 			if !r.inside(part, snakeRadius) {
 				t.Fatalf("respawn left a segment outside the arena at size %d", size)
 			}
-		}
-		for _, f := range r.food {
-			if !r.inside(point{float64(f.X), float64(f.Y)}, 0) {
-				t.Fatalf("pellet outside the arena at size %d", size)
+		})
+		for _, cell := range r.food.cells {
+			for _, f := range cell.pellets {
+				if !r.inside(f.position(), 0) {
+					t.Fatalf("pellet outside the arena at size %d", size)
+				}
 			}
 		}
 	}
@@ -105,18 +109,17 @@ func TestRoundBorderAndSafeRespawn(t *testing.T) {
 
 func TestGrowthPastOldLimit(t *testing.T) {
 	r := botTestRoom(false)
-	p := &player{id: "test", body: make([]point, 150)}
+	p := &player{id: "test", mass: 1500}
 	head := r.center()
-	for i := range p.body {
-		p.body[i] = point{head.X - float64(i*bodySpacing), head.Y}
-	}
+	p.trail.reset(head, 0)
 	r.players[p.id] = p
-	r.food = []food{{X: int(head.X), Y: int(head.Y), Mass: 4}}
+	r.food.init(r.settings.arenaSize)
+	r.food.add(food{X: int(head.X), Y: int(head.Y), Mass: 4}, false)
 	r.step()
-	if len(p.body) != 154 {
-		t.Fatalf("eating at length 150 should still grow the snake, got %d", len(p.body))
+	if p.mass != 1504 || p.bodyLength() <= 150*bodySpacing {
+		t.Fatalf("eating beyond the old length limit should still grow the snake, got score %d", p.mass)
 	}
-	if turnPerTick(1_000_000) <= 0 {
+	if turnPerTick(1_000_000, false) <= 0 {
 		t.Fatal("long snakes must still be able to turn")
 	}
 }
@@ -129,12 +132,9 @@ func TestHeadOnCollisionIsSimultaneous(t *testing.T) {
 		if side > 0 {
 			angle = math.Pi
 		}
-		p := &player{id: strconv.Itoa(side), angle: angle, wanted: angle,
-			body: make([]point, spawnLength)}
+		p := &player{id: strconv.Itoa(side), angle: angle, wanted: angle, mass: spawnMass}
 		head := point{center.X + float64(side*12), center.Y}
-		for i := range p.body {
-			p.body[i] = head.advance(angle, -float64(i*bodySpacing))
-		}
+		p.trail.reset(head, angle)
 		r.players[p.id] = p
 	}
 	r.step()
@@ -142,6 +142,106 @@ func TestHeadOnCollisionIsSimultaneous(t *testing.T) {
 		if p.life != 1 {
 			t.Fatal("both snakes should respawn after a head-on collision")
 		}
+	}
+}
+
+func TestTrailKeepsItsRadiusAfterRepeatedCircles(t *testing.T) {
+	const radius = 70.0
+	const stepsPerCircle = 72
+	const turn = 2 * math.Pi / stepsPerCircle
+	step := 2 * radius * math.Sin(turn/2)
+	length := 1.2 * stepsPerCircle * step
+	center := point{750, 750}
+	var trail trail
+	trail.reset(point{center.X + radius, center.Y}, math.Pi/2)
+	for i := range stepsPerCircle * 30 {
+		trail.advance(math.Pi/2+(float64(i)+.5)*turn, step)
+		trail.trim(length)
+	}
+	count := 0
+	trail.eachPoint(length, func(p point) {
+		count++
+		if got := math.Sqrt(distanceSquared(center, p)); math.Abs(got-radius) > .5 {
+			t.Fatalf("body cut inside the head's circular path: radius %.3f", got)
+		}
+	})
+	if count < int(length/bodySpacing) {
+		t.Fatal("trail shortened while turning")
+	}
+}
+
+func TestKeyboardTurnEndsWhenReleased(t *testing.T) {
+	r := botTestRoom(false)
+	p := &player{id: "test", mass: spawnMass}
+	p.trail.reset(r.center(), 0)
+	r.players[p.id] = p
+	oldAim := -math.Pi / 2
+	r.input(p.id, &oldAim, 0, false)
+	r.input(p.id, nil, 1, false)
+	for range 3 {
+		r.step()
+	}
+	turned := p.angle
+	if turned <= 0 {
+		t.Fatal("the turn should override the previous pointer heading")
+	}
+	r.input(p.id, nil, 0, false)
+	for range 3 {
+		r.step()
+	}
+	if p.angle != turned {
+		t.Fatal("the snake kept turning after the key was released")
+	}
+	r.input(p.id, nil, -1, false)
+	r.input(p.id, nil, 0, false)
+	r.step()
+	if p.angle >= turned {
+		t.Fatal("a tap between ticks should still turn the snake")
+	}
+}
+
+func TestCarcassDropsMoreMassForLargerSnakes(t *testing.T) {
+	lastCount := 0
+	for _, mass := range []int{spawnMass, 150, 500} {
+		r := botTestRoom(false)
+		r.food.init(r.settings.arenaSize)
+		p := player{mass: mass, color: 3}
+		p.trail.reset(point{400, 1500}, 0)
+		for range 120 {
+			p.trail.advance(0, 8)
+			p.trail.trim(p.bodyLength())
+		}
+		r.dropCarcass(&p)
+		count, total := 0, 0
+		for _, cell := range r.food.cells {
+			for _, f := range cell.pellets {
+				if f.Mass <= 3 || f.Glow != p.color+1 || f.Y != 1500 {
+					t.Fatalf("expected a higher-value pellet along the snake's path, got %+v", f)
+				}
+				count++
+				total += f.Mass
+			}
+		}
+		if total != mass*3/4 || count <= lastCount || count > maxDeathDrops {
+			t.Fatalf("score %d dropped %d points in %d pellets", mass, total, count)
+		}
+		lastCount = count
+	}
+}
+
+func TestDropLimitKeepsAmbientFoodAndNewestLoot(t *testing.T) {
+	var field foodField
+	field.init(defaultArenaSize)
+	field.add(food{X: 800, Y: 800, Mass: 1}, false)
+	field.add(food{X: 800, Y: 800, Mass: 4}, true)
+	for range maxDroppedFood {
+		field.add(food{X: 1200, Y: 1200, Mass: 5}, true)
+	}
+	if got := field.eat(point{800, 800}); got != 1 || field.ambient != 0 {
+		t.Fatalf("expected just the ambient pellet, got %d points", got)
+	}
+	if got := field.eat(point{1200, 1200}); got != 5*maxDroppedFood {
+		t.Fatalf("expected the newest drops, got %d points", got)
 	}
 }
 

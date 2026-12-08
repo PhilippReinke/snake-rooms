@@ -27,7 +27,7 @@
     </div>
     <button id="boost" type="button" aria-pressed="false">Boost</button>
     <div class="hint">Steer with mouse, touch, A/D, or ←/→ ·
-      Boost with W, ↑, Shift, or a mouse button</div>
+      Boost with Space, W, ↑, Shift, or a mouse button</div>
   </div>
   <main id="menu">
     <header>
@@ -49,6 +49,10 @@
           </button>
         </div>
         <div id="room-list" class="room-list"></div>
+        <section id="private-rooms" class="hidden">
+          <h3>Your private rooms</h3>
+          <div id="private-room-list"></div>
+        </section>
       </section>
       <section class="card">
         <h2>Join a private room</h2>
@@ -97,6 +101,16 @@
     </section>
     <p id="message" role="status"></p>
   </main>
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <form method="dialog">
+      <h2 id="delete-title">Delete room?</h2>
+      <p>Delete <strong id="delete-name"></strong>? Anyone playing in this room will return to the lounge.</p>
+      <div class="room-actions">
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="delete" class="delete-button">Delete room</button>
+      </div>
+    </form>
+  </dialog>
   <div id="share" class="share hidden">
     <span>Private room code: <strong id="share-code"></strong></span>
     <button id="copy-code" type="button">Copy code</button>

@@ -58,21 +58,18 @@ func (c *client) sendJSON(v any) {
 	}
 }
 
-func (c *client) writeLoop() {
+func (c *client) writeLoop(roomDone <-chan struct{}) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	defer c.ws.close()
-	var lastFood *foodUpdate
+	var lastFood []*foodUpdate
 	for {
 		select {
 		case frame := <-c.frames:
-			if frame.food != lastFood {
-				if err := c.ws.writeFrame(1, frame.food.data); err != nil {
-					return
-				}
-				lastFood = frame.food
+			if lastFood == nil {
+				lastFood = make([]*foodUpdate, len(frame.food))
 			}
-			if err := c.ws.writeFrame(1, frame.players); err != nil {
+			if err := c.ws.writeRoomFrame(frame, lastFood); err != nil {
 				return
 			}
 		case data := <-c.out:
@@ -84,6 +81,10 @@ func (c *client) writeLoop() {
 				return
 			}
 		case <-c.done:
+			return
+		case <-roomDone:
+			// Close code 1001 followed by the reason shown in the lounge.
+			c.ws.writeFrame(8, []byte("\x03\xe9Room was deleted."))
 			return
 		}
 	}
@@ -141,6 +142,13 @@ func (m *manager) room(id string) *room {
 	return m.rooms[id]
 }
 
+// The manager and room locks are held whenever a room is removed.
+func (m *manager) removeRoom(r *room) {
+	r.closed.Store(true)
+	close(r.done)
+	delete(m.rooms, r.id)
+}
+
 func (m *manager) cleanLoop() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -153,9 +161,7 @@ func (m *manager) cleanLoop() {
 			}
 			r.mu.Lock()
 			if len(r.players) == 0 {
-				r.closed.Store(true)
-				close(r.done)
-				delete(m.rooms, id)
+				m.removeRoom(r)
 			}
 			r.mu.Unlock()
 		}
@@ -220,6 +226,20 @@ func clientIP(r *http.Request) string {
 	return ip
 }
 
+const roomOwnerCookie = "snake-room-owner"
+
+func roomOwner(r *http.Request) string {
+	cookie, err := r.Cookie(roomOwnerCookie)
+	if err != nil || len(cookie.Value) != 32 {
+		return ""
+	}
+	return cookie.Value
+}
+
+func (r *room) ownedBy(owner string) bool {
+	return owner != "" && subtle.ConstantTimeCompare([]byte(r.owner), []byte(owner)) == 1
+}
+
 func (m *manager) listRooms(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, 405, "method not allowed")
@@ -232,15 +252,19 @@ func (m *manager) listRooms(w http.ResponseWriter, r *http.Request) {
 		Bots      bool   `json:"bots"`
 		BotCount  int    `json:"botCount"`
 		ArenaSize int    `json:"arenaSize"`
+		Private   bool   `json:"private"`
+		CanDelete bool   `json:"canDelete"`
 	}
 	rooms := make([]info, 0)
+	owner := roomOwner(r)
 	m.mu.RLock()
 	for _, room := range m.rooms {
-		if !room.private {
+		owned := room.ownedBy(owner)
+		if !room.private || owned {
 			rooms = append(rooms, info{
 				ID: room.id, Name: room.name, Players: room.count.Load(),
 				Bots: room.settings.botCount > 0, BotCount: room.settings.botCount,
-				ArenaSize: room.settings.arenaSize,
+				ArenaSize: room.settings.arenaSize, Private: room.private, CanDelete: owned,
 			})
 		}
 	}
@@ -312,8 +336,37 @@ func (m *manager) createRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newID()
-	m.rooms[id] = newRoom(id, req.Name, req.Private, settings, salt, hash)
+	owner := roomOwner(r)
+	if owner == "" {
+		owner = newID() + newID()
+		http.SetCookie(w, &http.Cookie{Name: roomOwnerCookie, Value: owner,
+			Path: "/api/rooms", HttpOnly: true, SameSite: http.SameSiteStrictMode,
+			Secure: r.TLS != nil || strings.HasPrefix(r.Header.Get("Origin"), "https://")})
+	}
+	room := newRoom(id, req.Name, req.Private, settings, salt, hash)
+	room.owner = owner
+	m.rooms[id] = room
 	writeJSON(w, 201, map[string]string{"id": id})
+}
+
+func (m *manager) deleteRoom(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeError(w, 403, "invalid origin")
+		return
+	}
+	owner := roomOwner(r)
+	m.mu.Lock()
+	room := m.rooms[r.PathValue("id")]
+	if room == nil || !room.ownedBy(owner) {
+		m.mu.Unlock()
+		writeError(w, 404, "room is missing or belongs to another browser")
+		return
+	}
+	room.mu.Lock()
+	m.removeRoom(room)
+	room.mu.Unlock()
+	m.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (m *manager) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -370,15 +423,22 @@ func (m *manager) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer room.remove(c.id)
 	welcome, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		ID        string `json:"id"`
-		Room      string `json:"room"`
-		ArenaSize int    `json:"arenaSize"`
-	}{Type: "welcome", ID: c.id, Room: room.id, ArenaSize: room.settings.arenaSize})
+		Type          string `json:"type"`
+		ID            string `json:"id"`
+		Room          string `json:"room"`
+		ArenaSize     int    `json:"arenaSize"`
+		TickRate      int    `json:"tickRate"`
+		SnapshotTicks int    `json:"snapshotTicks"`
+		FoodCellSize  int    `json:"foodCellSize"`
+		PathScale     int    `json:"pathScale"`
+		BodySpacing   int    `json:"bodySpacing"`
+	}{Type: "welcome", ID: c.id, Room: room.id, ArenaSize: room.settings.arenaSize,
+		TickRate: tickRate, SnapshotTicks: snapshotEvery, FoodCellSize: foodCellSize,
+		PathScale: pathScale, BodySpacing: bodySpacing})
 	if err := ws.writeFrame(1, welcome); err != nil {
 		return
 	}
-	go c.writeLoop()
+	go c.writeLoop(room.done)
 	defer close(c.done)
 	for {
 		data, err := ws.readText()
@@ -388,13 +448,14 @@ func (m *manager) handleWS(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Type  string   `json:"type"`
 			Angle *float64 `json:"angle"`
+			Turn  int      `json:"turn"`
 			Boost bool     `json:"boost"`
 		}
 		if json.Unmarshal(data, &input) != nil ||
 			input.Type != "input" {
 			continue
 		}
-		room.input(c.id, input.Angle, input.Boost)
+		room.input(c.id, input.Angle, input.Turn, input.Boost)
 	}
 }
 
@@ -402,7 +463,8 @@ func main() {
 	m := newManager()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/rooms", m.listRooms)
-	mux.HandleFunc("/api/rooms/create", m.createRoom)
+	mux.HandleFunc("POST /api/rooms/create", m.createRoom)
+	mux.HandleFunc("DELETE /api/rooms/{id}", m.deleteRoom)
 	mux.HandleFunc("/ws", m.handleWS)
 	static, err := fs.Sub(webFiles, "web")
 	if err != nil {
