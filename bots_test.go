@@ -46,14 +46,13 @@ func TestBotBreaksOutOfAnOrbit(t *testing.T) {
 	r.spawn(p)
 	r.players[p.id] = p
 	head := r.center()
-	for i := range p.body {
-		p.body[i] = point{head.X - float64(i*bodySpacing), head.Y}
-	}
+	p.trail.reset(head, 0)
 	p.angle, p.wanted = 0, 0
 	p.bot.checkpoint = head
 	r.tick = p.bot.checkTick
 	// This pellet sits inside the bot's turning circle.
-	r.food = []food{{X: int(head.X), Y: int(head.Y) + 22}}
+	r.food.init(r.settings.arenaSize)
+	r.food.add(food{X: int(head.X), Y: int(head.Y) + 22, Mass: 2}, false)
 	r.steerBot(p)
 	if p.bot.escapeUntil <= r.tick {
 		t.Fatal("a bot that made no progress should give up on the nearby bait")
@@ -61,7 +60,7 @@ func TestBotBreaksOutOfAnOrbit(t *testing.T) {
 	for range 2 * tickRate {
 		r.step()
 	}
-	if distanceSquared(head, p.body[0]) < 160*160 || p.life != 1 {
+	if distanceSquared(head, p.trail.head) < 160*160 || p.life != 1 {
 		t.Fatal("the bot should leave the area without crashing")
 	}
 }
@@ -94,7 +93,9 @@ func BenchmarkRoomTick(b *testing.B) {
 			r.add(&client{id: "human"}, "Human")
 			for b.Loop() {
 				r.step()
-				r.broadcast()
+				if r.tick%snapshotEvery == 0 {
+					r.broadcast()
+				}
 			}
 		})
 	}

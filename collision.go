@@ -19,14 +19,17 @@ func (g *bodyGrid) rebuild(players map[string]*player) {
 		g.cells = make(map[[2]int]int)
 	}
 	clear(g.cells)
-	clear(g.parts)
+	previousSize := len(g.parts)
 	g.parts = g.parts[:0]
 	for _, p := range players {
-		for _, position := range p.body {
+		p.trail.eachPoint(p.bodyLength(), func(position point) {
 			cell := [2]int{int(position.X / cellSize), int(position.Y / cellSize)}
 			g.parts = append(g.parts, bodyPart{position, p, g.cells[cell]})
 			g.cells[cell] = len(g.parts)
-		}
+		})
+	}
+	if previousSize > len(g.parts) {
+		clear(g.parts[len(g.parts):previousSize])
 	}
 }
 

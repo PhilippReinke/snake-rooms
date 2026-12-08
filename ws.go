@@ -136,6 +136,31 @@ func (c *wsConn) writeFrame(opcode byte, data []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := c.bufferFrame(opcode, data); err != nil {
+		return err
+	}
+	return c.w.Flush()
+}
+
+func (c *wsConn) writeRoomFrame(frame roomFrame, sent []*foodUpdate) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	for i, update := range frame.food {
+		if update != nil && update != sent[i] {
+			if err := c.bufferFrame(1, update.data); err != nil {
+				return err
+			}
+			sent[i] = update
+		}
+	}
+	if err := c.bufferFrame(1, frame.players); err != nil {
+		return err
+	}
+	return c.w.Flush()
+}
+
+func (c *wsConn) bufferFrame(opcode byte, data []byte) error {
 	header := []byte{0x80 | opcode}
 	switch {
 	case len(data) < 126:
@@ -150,10 +175,8 @@ func (c *wsConn) writeFrame(opcode byte, data []byte) error {
 	if _, err := c.w.Write(header); err != nil {
 		return err
 	}
-	if _, err := c.w.Write(data); err != nil {
-		return err
-	}
-	return c.w.Flush()
+	_, err := c.w.Write(data)
+	return err
 }
 
 func (c *wsConn) close() { c.conn.Close() }
